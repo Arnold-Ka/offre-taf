@@ -46,7 +46,25 @@ pub const SITES: &[EmployerSite] = &[
     },
 ];
 
-const SEARCH_TERMS: &[&str] = &["recrut", "recruit", "vacance de poste", "offre d'emploi"];
+/// Employers whose careers page uses the "WP Job Openings" plugin: vacancies are
+/// served at `/wp-json/wp/v2/awsm_job_openings`, with location and category as
+/// `job-location-<slug>` / `job-category-<slug>` entries of `class_list`.
+pub struct JobBoard {
+    pub company: &'static str,
+    pub base_url: &'static str,
+    /// Category slugs that are IT roles even when the title alone is ambiguous
+    /// (e.g. "Architecte" in an IT services company).
+    pub it_categories: &'static [&'static str],
+}
+
+/// Verified to answer `/wp-json/wp/v2/awsm_job_openings`. Append new employers here.
+pub const JOB_BOARDS: &[JobBoard] = &[JobBoard {
+    company: "Agitex",
+    base_url: "https://agitex.fr",
+    it_categories: &["developpeur", "experts-technique"],
+}];
+
+const SEARCH_TERMS: &[&str] =&["recrut", "recruit", "vacance de poste", "offre d'emploi"];
 const MAX_AGE_DAYS: i64 = 120;
 
 #[derive(Deserialize)]
@@ -65,6 +83,18 @@ struct WpRendered {
     rendered: String,
 }
 
+#[derive(Deserialize)]
+struct JobOpening {
+    link: String,
+    #[serde(default)]
+    date: Option<String>,
+    title: WpRendered,
+    #[serde(default)]
+    content: Option<WpRendered>,
+    #[serde(default)]
+    class_list: Vec<String>,
+}
+
 pub async fn employer_sites(client: &reqwest::Client) -> Result<Vec<CollectedJob>, reqwest::Error> {
     let mut jobs = Vec::new();
     let mut failures = 0;
@@ -79,10 +109,100 @@ pub async fn employer_sites(client: &reqwest::Client) -> Result<Vec<CollectedJob
             }
         }
     }
+    for board in JOB_BOARDS {
+        match job_board_jobs(client, board).await {
+            Ok(mut found) => jobs.append(&mut found),
+            Err(error) => {
+                tracing::warn!(%error, company = board.company, "employer job board failed");
+                failures += 1;
+                last_error = Some(error);
+            }
+        }
+    }
     match last_error {
-        Some(error) if failures == SITES.len() => Err(error),
+        Some(error) if failures == SITES.len() + JOB_BOARDS.len() => Err(error),
         _ => Ok(jobs),
     }
+}
+
+async fn job_board_jobs(
+    client: &reqwest::Client,
+    board: &JobBoard,
+) -> Result<Vec<CollectedJob>, reqwest::Error> {
+    let openings = client
+        .get(format!("{}/wp-json/wp/v2/awsm_job_openings", board.base_url))
+        .query(&[
+            ("per_page", "100"),
+            ("_fields", "date,link,title,content,class_list"),
+        ])
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Vec<JobOpening>>()
+        .await?;
+    Ok(openings
+        .into_iter()
+        .filter_map(|opening| opening_to_job(board, opening))
+        .collect())
+}
+
+/// Turns a `class_list` slug ("burkina-faso") into a label ("Burkina Faso").
+fn slug_label(slug: &str) -> String {
+    slug.split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Keeps IT openings located in Burkina Faso. The plugin unlists closed
+/// openings itself, so (unlike news posts) there is no age limit.
+fn opening_to_job(board: &JobBoard, opening: JobOpening) -> Option<CollectedJob> {
+    let slugs = |prefix: &str| {
+        opening
+            .class_list
+            .iter()
+            .filter_map(|class| class.strip_prefix(prefix))
+            .collect::<Vec<_>>()
+    };
+    let locations = slugs("job-location-");
+    if !locations.iter().any(|slug| slug.contains("burkina")) {
+        return None;
+    }
+    let title = html_to_text(&opening.title.rendered);
+    let it_category = slugs("job-category-")
+        .iter()
+        .any(|slug| board.it_categories.contains(slug));
+    if !is_it_role(&title) && !it_category {
+        return None;
+    }
+    let content = opening
+        .content
+        .map(|content| html_to_text(&content.rendered))
+        .unwrap_or_default();
+    let location = locations
+        .iter()
+        .map(|slug| slug_label(slug))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(CollectedJob {
+        work_mode: work_mode_from_text(&format!("{title} {content}")),
+        contract_type: contract_from_text(&content),
+        title,
+        company: board.company.to_owned(),
+        location: Some(location),
+        eligibility_confidence: String::new(),
+        description: content,
+        source_url: opening.link,
+        source_name: format!("{} · site officiel", board.company),
+        posted_at: opening.date.as_deref().and_then(parse_wp_date),
+    })
 }
 
 async fn site_jobs(
@@ -281,6 +401,31 @@ mod tests {
         assert!(notice_to_job(site, post("Avis de recrutement d’un chef d’usine", "")).is_none());
         assert!(notice_to_job(site, post("Bénin : L’intelligence artificielle et le numérique au cœur de la réforme du recrutement dans la fonction publique", "")).is_none());
         assert!(notice_to_job(site, post("CBI Burkina is recruiting a Database Administrator", "")).is_some());
+    }
+
+    fn opening(title: &str, classes: &[&str]) -> JobOpening {
+        JobOpening {
+            link: "https://agitex.fr/offres-demploi/poste/".to_owned(),
+            date: Some("2024-01-30T14:46:37".to_owned()),
+            title: WpRendered { rendered: title.to_owned() },
+            content: Some(WpRendered { rendered: "<p>Poste en CDI à Ouagadougou.</p>".to_owned() }),
+            class_list: classes.iter().map(|class| (*class).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn job_board_keeps_burkina_it_openings() {
+        let board = &JOB_BOARDS[0];
+        let job = opening_to_job(
+            board,
+            opening("Architecte", &["job-category-experts-technique", "job-location-burkina-faso", "job-location-france"]),
+        )
+        .expect("IT category in Burkina is kept");
+        assert_eq!(job.location.as_deref(), Some("Burkina Faso, France"));
+        assert_eq!(job.contract_type, "CDI");
+        assert!(opening_to_job(board, opening("Développeur full stack Java/Angular", &["job-location-burkina-faso"])).is_some());
+        assert!(opening_to_job(board, opening("Développeur Java", &["job-location-france"])).is_none());
+        assert!(opening_to_job(board, opening("Commercial", &["job-category-ventes", "job-location-burkina-faso"])).is_none());
     }
 
     #[test]
